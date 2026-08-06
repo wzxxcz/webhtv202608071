@@ -8,6 +8,7 @@ import androidx.annotation.Nullable;
 
 import com.github.catvod.net.interceptor.AuthInterceptor;
 import com.github.catvod.crawler.SpiderDebug;
+import com.github.catvod.net.interceptor.HostExceptionInterceptor;
 import com.github.catvod.net.interceptor.RequestInterceptor;
 import com.github.catvod.net.interceptor.ResponseInterceptor;
 
@@ -233,7 +234,7 @@ public class OkHttp {
     }
 
     private static OkHttpClient.Builder getBuilder() {
-        OkHttpClient.Builder builder = new OkHttpClient.Builder().addInterceptor(requestInterceptor()).addInterceptor(authInterceptor()).addNetworkInterceptor(responseInterceptor()).connectTimeout(TIMEOUT, TimeUnit.MILLISECONDS).readTimeout(TIMEOUT, TimeUnit.MILLISECONDS).writeTimeout(TIMEOUT, TimeUnit.MILLISECONDS).dns(dns()).hostnameVerifier((hostname, session) -> true).sslSocketFactory(getSSLContext().getSocketFactory(), trustAllCertificates());
+        OkHttpClient.Builder builder = new OkHttpClient.Builder().addInterceptor(new HostExceptionInterceptor()).addInterceptor(requestInterceptor()).addInterceptor(authInterceptor()).addNetworkInterceptor(responseInterceptor()).connectTimeout(TIMEOUT, TimeUnit.MILLISECONDS).readTimeout(TIMEOUT, TimeUnit.MILLISECONDS).writeTimeout(TIMEOUT, TimeUnit.MILLISECONDS).dns(dns()).hostnameVerifier((hostname, session) -> true).sslSocketFactory(getSSLContext().getSocketFactory(), trustAllCertificates());
         HttpLoggingInterceptor logging = new HttpLoggingInterceptor().setLevel(HttpLoggingInterceptor.Level.BODY);
         builder.proxyAuthenticator(authenticator());
         //builder.addNetworkInterceptor(logging);
@@ -280,31 +281,31 @@ public class OkHttp {
         @Override
         public void callStart(@NonNull Call call) {
             if (!SpiderDebug.isEnabled()) return;
-            log(call, "start", "method=" + call.request().method() + ", headers=" + call.request().headers());
+            log(call, "start", "method=" + call.request().method() + OkHttpLogPolicy.requestMetadata(call.request().headers()));
         }
 
         @Override
         public void connectStart(@NonNull Call call, @NonNull InetSocketAddress inetSocketAddress, @NonNull java.net.Proxy proxy) {
             if (!SpiderDebug.isEnabled()) return;
-            log(call, "connectStart", "address=" + inetSocketAddress + ", proxy=" + proxy);
+            log(call, "connectStart", "host=" + OkHttpLogPolicy.redactHost(inetSocketAddress.getHostString()) + ", proxyType=" + proxy.type());
         }
 
         @Override
         public void connectEnd(@NonNull Call call, @NonNull InetSocketAddress inetSocketAddress, @NonNull java.net.Proxy proxy, @Nullable Protocol protocol) {
             if (!SpiderDebug.isEnabled()) return;
-            log(call, "connectEnd", "address=" + inetSocketAddress + ", proxy=" + proxy + ", protocol=" + protocol);
+            log(call, "connectEnd", "host=" + OkHttpLogPolicy.redactHost(inetSocketAddress.getHostString()) + ", proxyType=" + proxy.type() + ", protocol=" + protocol);
         }
 
         @Override
         public void connectFailed(@NonNull Call call, @NonNull InetSocketAddress inetSocketAddress, @NonNull java.net.Proxy proxy, @Nullable Protocol protocol, @NonNull IOException ioe) {
             if (!SpiderDebug.isEnabled()) return;
-            log(call, "connectFailed", "address=" + inetSocketAddress + ", proxy=" + proxy + ", protocol=" + protocol + ", error=" + error(ioe));
+            log(call, "connectFailed", "host=" + OkHttpLogPolicy.redactHost(inetSocketAddress.getHostString()) + ", proxyType=" + proxy.type() + ", protocol=" + protocol + ", error=" + error(ioe));
         }
 
         @Override
         public void connectionAcquired(@NonNull Call call, @NonNull Connection connection) {
             if (!SpiderDebug.isEnabled()) return;
-            log(call, "connectionAcquired", "route=" + connection.route());
+            log(call, "connectionAcquired", "protocol=" + connection.protocol() + ", proxyType=" + connection.route().proxy().type());
         }
 
         @Override
@@ -326,7 +327,7 @@ public class OkHttp {
         }
 
         private void log(Call call, String event, String message) {
-            SpiderDebug.log("okhttp-player", "%s url=%s %s", event, call.request().url(), message);
+            SpiderDebug.log("okhttp-player", "%s url=%s %s", event, OkHttpLogPolicy.redactUrl(call.request().url()), message);
         }
 
         private long elapsedMs() {
@@ -334,16 +335,7 @@ public class OkHttp {
         }
 
         private String error(Throwable error) {
-            StringBuilder builder = new StringBuilder();
-            Throwable current = error;
-            int depth = 0;
-            while (current != null && depth++ < 8) {
-                if (builder.length() > 0) builder.append(" <- ");
-                builder.append(current.getClass().getName());
-                if (current.getMessage() != null) builder.append(": ").append(current.getMessage());
-                current = current.getCause();
-            }
-            return builder.toString();
+            return OkHttpLogPolicy.errorChain(error);
         }
     }
 

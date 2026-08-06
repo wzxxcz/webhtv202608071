@@ -27,6 +27,9 @@ public final class MpvPerformanceSetting {
     public static final int PRIORITY_PERFORMANCE = 0;
     public static final int PRIORITY_CONFIG = 1;
 
+    // Keep automatic Surface direct output paused independently from hardware decoder quirks.
+    private static final boolean SURFACE_AUTO_STABILITY_GUARD_ENABLED = true;
+    private static final boolean ZERO_COPY_DEVICE_GUARD_ENABLED = true;
     private static final String KEY_OUTPUT_MODE = "perf_mpv_output_mode";
     private static final String KEY_HWDEC = "perf_mpv_hwdec";
     private static final String KEY_SYNC = "perf_mpv_sync";
@@ -52,11 +55,21 @@ public final class MpvPerformanceSetting {
     }
 
     public static String getOutputModeText() {
-        return switch (getOutputMode()) {
+        int mode = getOutputMode();
+        if (mode == OUTPUT_SURFACE_DIRECT && isZeroCopyBlocked()) return "电视直出（设备保护：GPU）";
+        return switch (mode) {
             case OUTPUT_GPU -> "GPU完整";
             case OUTPUT_SURFACE_DIRECT -> "电视直出";
             default -> "自动";
         };
+    }
+
+    public static boolean isAutoSurfaceDirectEnabled() {
+        return !SURFACE_AUTO_STABILITY_GUARD_ENABLED && !isZeroCopyBlocked();
+    }
+
+    public static boolean isZeroCopyBlocked() {
+        return ZERO_COPY_DEVICE_GUARD_ENABLED && MpvHardwarePolicy.blocksZeroCopy();
     }
 
     public static boolean shouldUseSurfaceDirect(boolean autoEligible, boolean leanback, boolean hardDecode) {
@@ -64,11 +77,15 @@ public final class MpvPerformanceSetting {
     }
 
     static boolean resolveSurfaceDirect(int outputMode, boolean autoEligible, boolean leanback, boolean hardDecode) {
-        if (!hardDecode) return false;
+        return resolveSurfaceDirect(outputMode, autoEligible, leanback, hardDecode, isZeroCopyBlocked());
+    }
+
+    static boolean resolveSurfaceDirect(int outputMode, boolean autoEligible, boolean leanback, boolean hardDecode, boolean zeroCopyBlocked) {
+        if (!hardDecode || zeroCopyBlocked) return false;
         return switch (clamp(outputMode, OUTPUT_AUTO, OUTPUT_SURFACE_DIRECT)) {
             case OUTPUT_SURFACE_DIRECT -> true;
             case OUTPUT_GPU -> false;
-            default -> leanback && autoEligible;
+            default -> !SURFACE_AUTO_STABILITY_GUARD_ENABLED && leanback && autoEligible;
         };
     }
 
@@ -82,7 +99,17 @@ public final class MpvPerformanceSetting {
     }
 
     public static String getHwdecOption() {
-        return switch (getHwdecMode()) {
+        return resolveHwdecOption(getHwdecMode(), isZeroCopyBlocked());
+    }
+
+    static String resolveHwdecOption(int mode) {
+        return resolveHwdecOption(mode, isZeroCopyBlocked());
+    }
+
+    static String resolveHwdecOption(int mode, boolean zeroCopyBlocked) {
+        int resolvedMode = clamp(mode, HWDEC_AUTO, HWDEC_COPY);
+        if (zeroCopyBlocked) return "mediacodec-copy";
+        return switch (resolvedMode) {
             case HWDEC_DIRECT -> "mediacodec";
             case HWDEC_COPY -> "mediacodec-copy";
             default -> "mediacodec,mediacodec-copy";
@@ -90,7 +117,15 @@ public final class MpvPerformanceSetting {
     }
 
     public static String getHwdecText() {
-        return switch (getHwdecMode()) {
+        return resolveHwdecText(getHwdecMode(), isZeroCopyBlocked());
+    }
+
+    static String resolveHwdecText(int mode, boolean zeroCopyBlocked) {
+        int resolvedMode = clamp(mode, HWDEC_AUTO, HWDEC_COPY);
+        if (zeroCopyBlocked) {
+            return resolvedMode == HWDEC_DIRECT ? "零拷贝（设备保护：兼容复制）" : resolvedMode == HWDEC_AUTO ? "自动（设备保护：兼容复制）" : "兼容复制";
+        }
+        return switch (resolvedMode) {
             case HWDEC_DIRECT -> "零拷贝优先";
             case HWDEC_COPY -> "兼容复制";
             default -> "自动回退";
@@ -170,7 +205,11 @@ public final class MpvPerformanceSetting {
     }
 
     public static int getFrameRateMode() {
-        return clamp(Prefers.getInt(KEY_FRAME_RATE, FRAME_RATE_SEAMLESS), FRAME_RATE_OFF, FRAME_RATE_SEAMLESS);
+        return resolveFrameRateMode(Prefers.getInt(KEY_FRAME_RATE, FRAME_RATE_SEAMLESS));
+    }
+
+    static int resolveFrameRateMode(int value) {
+        return clamp(value, FRAME_RATE_OFF, FRAME_RATE_SEAMLESS);
     }
 
     public static void putFrameRateMode(int value) {
@@ -201,6 +240,12 @@ public final class MpvPerformanceSetting {
     }
 
     public static String getHlsBitrateText() {
+        return getHlsBitrateText(
+                PlaybackPerformanceSetting.isAuto(PlayerSetting.MPV));
+    }
+
+    public static String getHlsBitrateText(boolean automatic) {
+        if (automatic) return "自动 · ≤15Mbps起步";
         return switch (getHlsBitrateMode()) {
             case HLS_15_MBPS -> "不超过15Mbps";
             case HLS_8_MBPS -> "不超过8Mbps";
@@ -266,17 +311,21 @@ public final class MpvPerformanceSetting {
         applyRebufferPreset(PlaybackPerformanceSetting.PROFILE_RECOMMENDED);
     }
 
-    public static void applyCompatible() {
-        Prefers.put(KEY_OUTPUT_MODE, OUTPUT_GPU);
-        Prefers.put(KEY_HWDEC, HWDEC_COPY);
+    public static void applyAuto() {
+        Prefers.put(KEY_OUTPUT_MODE, OUTPUT_AUTO);
+        Prefers.put(KEY_HWDEC, HWDEC_AUTO);
         Prefers.put(KEY_SYNC, SYNC_AUDIO);
         Prefers.put(KEY_FRAME_DROP, FRAME_DROP_OUTPUT);
         Prefers.put(KEY_INTERPOLATION, false);
         Prefers.put(KEY_SOFT_TUNE, SOFT_TUNE_MILD);
         Prefers.put(KEY_VERBOSE_LOG, false);
-        Prefers.put(KEY_FRAME_RATE, FRAME_RATE_OFF);
+        Prefers.put(KEY_FRAME_RATE, FRAME_RATE_SEAMLESS);
         Prefers.put(KEY_HLS_BITRATE, HLS_HIGHEST);
-        applyRebufferPreset(PlaybackPerformanceSetting.PROFILE_COMPATIBLE);
+        applyRebufferPreset(PlaybackPerformanceSetting.PROFILE_AUTO);
+    }
+
+    public static void applyCompatible() {
+        applyLightweight();
     }
 
     public static void applyLightweight() {
@@ -285,9 +334,9 @@ public final class MpvPerformanceSetting {
         Prefers.put(KEY_SYNC, SYNC_AUDIO);
         Prefers.put(KEY_FRAME_DROP, FRAME_DROP_OUTPUT);
         Prefers.put(KEY_INTERPOLATION, false);
-        Prefers.put(KEY_SOFT_TUNE, SOFT_TUNE_AGGRESSIVE);
+        Prefers.put(KEY_SOFT_TUNE, SOFT_TUNE_MILD);
         Prefers.put(KEY_VERBOSE_LOG, false);
-        Prefers.put(KEY_FRAME_RATE, FRAME_RATE_SEAMLESS);
+        Prefers.put(KEY_FRAME_RATE, FRAME_RATE_OFF);
         Prefers.put(KEY_HLS_BITRATE, HLS_8_MBPS);
         applyRebufferPreset(PlaybackPerformanceSetting.PROFILE_LIGHTWEIGHT);
     }
@@ -298,8 +347,8 @@ public final class MpvPerformanceSetting {
 
     static int rebufferForPreset(int profile) {
         return switch (profile) {
-            case PlaybackPerformanceSetting.PROFILE_COMPATIBLE -> 3_000;
-            case PlaybackPerformanceSetting.PROFILE_LIGHTWEIGHT -> 1_000;
+            case PlaybackPerformanceSetting.PROFILE_COMPATIBLE,
+                 PlaybackPerformanceSetting.PROFILE_LIGHTWEIGHT -> 3_000;
             default -> 2_000;
         };
     }

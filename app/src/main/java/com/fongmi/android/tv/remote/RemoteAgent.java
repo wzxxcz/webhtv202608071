@@ -10,7 +10,6 @@ import com.fongmi.android.tv.remote.RemoteModels.RemoteProfile;
 import com.fongmi.android.tv.remote.RemoteModels.RemoteStoreFile;
 import com.fongmi.android.tv.remote.RemoteModels.ServerCapabilities;
 import com.fongmi.android.tv.utils.Task;
-import com.github.catvod.crawler.SpiderDebug;
 import com.github.catvod.net.OkHttp;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -95,14 +94,19 @@ public final class RemoteAgent {
                 else RemoteAgentService.stop(App.get());
             }
         } catch (Throwable e) {
-            SpiderDebug.log("remote", "agent start failed error=%s", e.getMessage());
+            log("agent start failed error=%s", e.getMessage());
         }
+    }
+
+    private static void log(String format, Object... args) {
+        RemoteLog.log(format, args);
     }
 
     private static final class Session {
         private final String serverOrigin;
         private volatile ScheduledFuture<?> future;
         private volatile WebSocket webSocket;
+        private volatile boolean active;
         private volatile boolean busy;
         private volatile boolean webSocketSupported;
         private volatile boolean webSocketConnected;
@@ -115,20 +119,22 @@ public final class RemoteAgent {
         }
 
         private synchronized void start() {
+            active = true;
             if (future != null && !future.isCancelled()) return;
             future = Task.scheduler().scheduleWithFixedDelay(() -> Task.execute(this::pollSafely), 0, POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
-            SpiderDebug.log("remote", "session started origin=%s", serverOrigin);
+            log("session started origin=%s", serverOrigin);
         }
 
         private synchronized void stop() {
+            active = false;
             if (future != null) future.cancel(false);
             future = null;
             closeWebSocket();
-            SpiderDebug.log("remote", "session stopped origin=%s", serverOrigin);
+            log("session stopped origin=%s", serverOrigin);
         }
 
         private void pollSafely() {
-            if (busy) return;
+            if (!active || busy) return;
             busy = true;
             try {
                 RemoteProfile profile = RemoteStore.getProfileByOrigin(serverOrigin);
@@ -142,25 +148,30 @@ public final class RemoteAgent {
                 long now = System.currentTimeMillis();
                 if (lastRegister <= 0 || now - lastRegister > REGISTER_INTERVAL_MS) {
                     ServerCapabilities capabilities = client.capabilities();
+                    if (!active) return;
                     client.register();
+                    if (!active) return;
                     profile.updatedAt = now;
                     RemoteStore.upsertProfile(profile);
                     webSocketSupported = capabilities != null && capabilities.capabilities != null && capabilities.capabilities.webSocket;
                     lastRegister = now;
                 }
+                if (!active) return;
                 if (webSocketSupported) {
                     ensureWebSocket(profile);
-                    if (webSocketConnected) return;
+                    if (!active || webSocketConnected) return;
                 }
                 PollResponse response = client.poll();
+                if (!active) return;
                 RemoteCommand command = response == null ? null : response.command;
                 if (command == null || TextUtils.isEmpty(command.id)) return;
-                SpiderDebug.log("remote", "command received origin=%s id=%s type=%s", serverOrigin, command.id, command.type);
+                log("command received origin=%s id=%s type=%s", serverOrigin, command.id, command.type);
                 executeCommand(profile, command);
             } catch (Throwable e) {
+                if (!active) return;
                 if (System.currentTimeMillis() - lastErrorLog > 30_000L) {
                     lastErrorLog = System.currentTimeMillis();
-                    SpiderDebug.log("remote", "poll failed origin=%s error=%s", serverOrigin, e.getMessage());
+                    log("poll failed origin=%s error=%s", serverOrigin, e.getMessage());
                 }
                 lastRegister = 0;
             } finally {
@@ -168,8 +179,8 @@ public final class RemoteAgent {
             }
         }
 
-        private void ensureWebSocket(RemoteProfile profile) {
-            if (webSocketConnected || webSocket != null) return;
+        private synchronized void ensureWebSocket(RemoteProfile profile) {
+            if (!active || webSocketConnected || webSocket != null) return;
             long now = System.currentTimeMillis();
             if (now - lastWebSocketAttempt < WEBSOCKET_RETRY_MS) return;
             lastWebSocketAttempt = now;
@@ -182,43 +193,56 @@ public final class RemoteAgent {
                         .newWebSocket(client.webSocketRequest(), new Listener(this, profile.serverOrigin, client.webSocketHello()));
             } catch (Throwable e) {
                 closeWebSocket();
-                SpiderDebug.log("remote", "websocket start failed origin=%s error=%s", serverOrigin, e.getMessage());
+                log("websocket start failed origin=%s error=%s", serverOrigin, e.getMessage());
             }
         }
 
         private void executeCommand(RemoteProfile profile, RemoteCommand command) {
-            if (profile == null || command == null || TextUtils.isEmpty(command.id)) return;
+            if (!active || !RemoteStore.shouldStart(profile) || command == null || TextUtils.isEmpty(command.id)) return;
             try {
                 if (App.activity() == null) {
+                    if (!active) return;
                     new RemoteClient(profile).commandResult(command.id, RemoteCommandResult.failure("App is not open"));
                     return;
                 }
                 RemoteCommandResult result = RemoteCommandExecutor.execute(profile, command);
+                if (!active) return;
                 new RemoteClient(profile).commandResult(command.id, result);
             } catch (Throwable e) {
-                SpiderDebug.log("remote", "command execute failed origin=%s id=%s error=%s", serverOrigin, command.id, e.getMessage());
+                if (active) log("command execute failed origin=%s id=%s error=%s", serverOrigin, command.id, e.getMessage());
             }
         }
 
-        private synchronized void onWebSocketOpen() {
+        private synchronized boolean onWebSocketOpen(WebSocket socket) {
+            if (!active || webSocket != socket) {
+                socket.close(1000, "stop");
+                return false;
+            }
             webSocketConnected = true;
-            SpiderDebug.log("remote", "websocket connected origin=%s", serverOrigin);
+            log("websocket connected origin=%s", serverOrigin);
+            return true;
         }
 
-        private synchronized void onWebSocketClosed() {
+        private synchronized boolean isCurrentWebSocket(WebSocket socket) {
+            return active && webSocket == socket;
+        }
+
+        private synchronized void onWebSocketClosed(WebSocket socket) {
+            if (webSocket != socket) return;
             webSocketConnected = false;
             webSocket = null;
-            SpiderDebug.log("remote", "websocket closed origin=%s", serverOrigin);
+            log("websocket closed origin=%s", serverOrigin);
         }
 
-        private synchronized void onWebSocketFailure(Throwable t, Response response) {
+        private synchronized void onWebSocketFailure(WebSocket socket, Throwable t, Response response) {
+            if (webSocket != socket) return;
             webSocketSupported = false;
-            onWebSocketClosed();
+            onWebSocketClosed(socket);
             int code = response == null ? 0 : response.code();
             if (code == 426) {
-                SpiderDebug.log("remote", "websocket unavailable origin=%s code=%s fallback=poll", serverOrigin, code);
+                log("websocket unavailable origin=%s code=%s fallback=poll", serverOrigin, code);
             } else {
-                SpiderDebug.log("remote", "websocket failed origin=%s error=%s", serverOrigin, t == null ? "" : t.getMessage());
+                log("websocket failed origin=%s error=%s", serverOrigin, t == null ? "" : t.getMessage());
             }
         }
 
@@ -243,12 +267,13 @@ public final class RemoteAgent {
 
         @Override
         public void onOpen(WebSocket webSocket, Response response) {
-            session.onWebSocketOpen();
+            if (!session.onWebSocketOpen(webSocket)) return;
             webSocket.send(hello);
         }
 
         @Override
         public void onMessage(WebSocket webSocket, String text) {
+            if (!session.isCurrentWebSocket(webSocket)) return;
             try {
                 JsonObject object = App.gson().fromJson(text, JsonObject.class);
                 if (object == null || !object.has("command")) return;
@@ -257,21 +282,25 @@ public final class RemoteAgent {
                 RemoteCommand command = App.gson().fromJson(element, RemoteCommand.class);
                 if (command == null || TextUtils.isEmpty(command.id)) return;
                 RemoteProfile profile = RemoteStore.getProfileByOrigin(serverOrigin);
-                SpiderDebug.log("remote", "websocket command received origin=%s id=%s type=%s", serverOrigin, command.id, command.type);
+                if (!RemoteStore.shouldStart(profile)) {
+                    session.closeWebSocket();
+                    return;
+                }
+                log("websocket command received origin=%s id=%s type=%s", serverOrigin, command.id, command.type);
                 Task.execute(() -> session.executeCommand(profile, command));
             } catch (Throwable e) {
-                SpiderDebug.log("remote", "websocket message failed origin=%s error=%s", serverOrigin, e.getMessage());
+                log("websocket message failed origin=%s error=%s", serverOrigin, e.getMessage());
             }
         }
 
         @Override
         public void onClosed(WebSocket webSocket, int code, String reason) {
-            session.onWebSocketClosed();
+            session.onWebSocketClosed(webSocket);
         }
 
         @Override
         public void onFailure(WebSocket webSocket, Throwable t, Response response) {
-            session.onWebSocketFailure(t, response);
+            session.onWebSocketFailure(webSocket, t, response);
         }
     }
 }

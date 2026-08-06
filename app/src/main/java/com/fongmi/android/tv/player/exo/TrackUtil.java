@@ -1,17 +1,19 @@
 package com.fongmi.android.tv.player.exo;
 
+import androidx.media3.common.C;
 import androidx.media3.common.Format;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.Player;
 import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
-import androidx.media3.common.C;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 
 import com.fongmi.android.tv.bean.Track;
 import com.fongmi.android.tv.player.PlayerHelper;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,8 +40,45 @@ public class TrackUtil {
         return supported != null ? supported : first;
     }
 
+    public static Format explicitlySelectedFormat(Tracks tracks, int type) {
+        if (tracks == null || tracks.isEmpty()) return null;
+        List<Format> selected = new ArrayList<>();
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != type) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSelected(i)) continue;
+                selected.add(group.getTrackFormat(i));
+                if (selected.size() > 1) return null;
+            }
+        }
+        return onlySelectedFormat(selected);
+    }
+
+    static Format onlySelectedFormat(List<Format> selected) {
+        return selected != null && selected.size() == 1 ? selected.get(0) : null;
+    }
+
     public static void reset(Player player) {
         player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon().clearOverrides().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false).setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build());
+    }
+
+public static void reset(Player player, int type) {
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon().clearOverridesOfType(type).setTrackTypeDisabled(type, false).build());
+    }
+
+    public static boolean preferAAC(Player player) {
+        TrackInfo info = findAAC(player);
+        if (info == null) return false;
+        if (info.trackGroup.isTrackSelected(info.trackIndex)) return false;
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon().setOverrideForType(new TrackSelectionOverride(info.trackGroup.getMediaTrackGroup(), List.of(info.trackIndex))).build());
+        return true;
+    }
+
+    public static boolean hasTrack(Player player, List<Track> tracks, int type) {
+        for (Track track : tracks) {
+            if (track.getType() == type && find(player, track) != null) return true;
+        }
+        return false;
     }
 
     public static void enable(Player player, int type) {
@@ -59,6 +98,29 @@ public class TrackUtil {
             }
         }
         return null;
+    }
+
+    private static TrackInfo findAAC(Player player) {
+        TrackInfo best = null;
+        for (Tracks.Group trackGroup : player.getCurrentTracks().getGroups()) {
+            if (trackGroup.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < trackGroup.length; i++) {
+                Format format = trackGroup.getTrackFormat(i);
+                if (!trackGroup.isTrackSupported(i) || !isAAC(format)) continue;
+                TrackInfo info = new TrackInfo(trackGroup, i);
+                if (best == null || getBitrate(format) > getBitrate(best.trackGroup.getTrackFormat(best.trackIndex))) best = info;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isAAC(Format format) {
+        String codecs = format.codecs == null ? "" : format.codecs.toLowerCase();
+        return MimeTypes.AUDIO_AAC.equals(format.sampleMimeType) || codecs.contains("mp4a") || codecs.contains("aac");
+    }
+
+    private static int getBitrate(Format format) {
+        return Math.max(format.averageBitrate, format.peakBitrate);
     }
 
     public static void setTrackSelection(Player player, List<Track> tracks) {

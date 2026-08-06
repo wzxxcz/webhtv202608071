@@ -30,10 +30,15 @@ final class MpvCacheObserverState {
             | bit(Metric.FORWARD_BYTES)
             | bit(Metric.TOTAL_BYTES)
             | bit(Metric.FILE_BYTES);
+
     private int observedMask;
     private long fileLoadedAtMs = -1;
     private long lastFallbackQueryAtMs = -1;
     private long lastDynamicObserverAtMs = -1;
+
+    boolean record(String property, Object value) {
+        return record(property, value, -1);
+    }
 
     boolean record(String property, Object value, long nowMs) {
         Metric metric = metricForProperty(property);
@@ -41,7 +46,7 @@ final class MpvCacheObserverState {
         int bit = bit(metric);
         boolean firstValue = (observedMask & bit) == 0;
         observedMask |= bit;
-        if (isDynamic(metric)) lastDynamicObserverAtMs = Math.max(0, nowMs);
+        if (nowMs >= 0 && isDynamic(metric)) lastDynamicObserverAtMs = nowMs;
         return firstValue;
     }
 
@@ -74,6 +79,10 @@ final class MpvCacheObserverState {
 
     void onFallbackQuery(long nowMs) {
         lastFallbackQueryAtMs = Math.max(0, nowMs);
+    }
+
+    boolean hasObservedValues() {
+        return observedMask != 0;
     }
 
     int observedCount() {

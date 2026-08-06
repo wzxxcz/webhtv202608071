@@ -28,6 +28,8 @@ public class PlaybackRecord {
     public String event;
     public String eventId;
     public long timestamp;
+    public String scope;
+    public long deletedAt;
     public String sessionId;
     public String dedupeKey;
     public int cid;
@@ -48,6 +50,7 @@ public class PlaybackRecord {
     public long durationMs;
     public double progress;
     public float speed;
+    public boolean speedOverride;
     public boolean completed;
     public String appVersion;
     public String client;
@@ -58,6 +61,7 @@ public class PlaybackRecord {
         this.timestamp = System.currentTimeMillis();
         this.event = "";
         this.eventId = "";
+        this.scope = "";
         this.sessionId = "";
         this.dedupeKey = "";
         this.configKey = "";
@@ -104,9 +108,34 @@ public class PlaybackRecord {
         record.durationMs = duration(history, player);
         record.progress = progress(record.positionMs, record.durationMs);
         record.speed = speed(history, player);
+        record.speedOverride = history.hasUserSpeed();
         record.state = state(player);
         record.completed = completed(record.state, record.positionMs, record.durationMs);
         record.dedupeKey = dedupeKey(record);
+        record.clientKey = clientKey();
+        return record;
+    }
+
+    public static PlaybackRecord deleted(PlaybackProgressDeleteInput input, int cid) {
+        PlaybackRecord record = new PlaybackRecord();
+        if (input == null) return record;
+        input.normalize();
+        if (input.deletedAt <= 0) input.deletedAt = System.currentTimeMillis();
+        record.event = "playback.deleted";
+        record.eventId = UUID.randomUUID().toString();
+        record.timestamp = input.deletedAt;
+        record.deletedAt = input.deletedAt;
+        record.scope = input.isAllScope() ? "all" : input.isSiteScope() ? "site" : "item";
+        record.cid = cid;
+        record.configKey = TextUtils.isEmpty(input.configKey) ? PlaybackConfigIdentity.keyForCid(cid) : input.configKey;
+        record.configName = PlaybackConfigIdentity.nameForCid(cid);
+        record.historyKey = safe(input.historyKey);
+        record.siteKey = safe(input.siteKey);
+        record.siteName = siteName(record.siteKey);
+        record.vodId = safe(input.vodId);
+        record.episodeName = safe(input.episodeName);
+        record.state = "deleted";
+        record.dedupeKey = sha256(join(record.configKey, record.scope, record.historyKey, record.siteKey, record.vodId));
         record.clientKey = clientKey();
         return record;
     }
@@ -126,6 +155,8 @@ public class PlaybackRecord {
         if (policy.includes("event")) record.event = event;
         if (policy.includes("eventId")) record.eventId = eventId;
         if (policy.includes("timestamp")) record.timestamp = timestamp;
+        if (policy.includes("scope")) record.scope = scope;
+        if (policy.includes("deletedAt")) record.deletedAt = deletedAt;
         if (policy.includes("sessionId")) record.sessionId = sessionId;
         if (policy.includes("dedupeKey")) record.dedupeKey = dedupeKey;
         if (policy.includes("cid")) record.cid = cid;
@@ -146,6 +177,7 @@ public class PlaybackRecord {
         if (policy.includes("durationMs")) record.durationMs = durationMs;
         if (policy.includes("progress")) record.progress = progress;
         if (policy.includes("speed")) record.speed = speed;
+        if (policy.includes("speedOverride")) record.speedOverride = speedOverride;
         if (policy.includes("completed")) record.completed = completed;
         if (policy.includes("appVersion")) record.appVersion = appVersion;
         if (policy.includes("client")) record.client = client;
@@ -155,10 +187,13 @@ public class PlaybackRecord {
 
     public JsonObject toJson(PlaybackFieldPolicy policy) {
         JsonObject object = new JsonObject();
+        boolean deletion = "playback.deleted".equals(event);
         if (policy.includes("schema")) object.addProperty("schema", schema);
         if (policy.includes("event") && !TextUtils.isEmpty(event)) object.addProperty("event", event);
         if (policy.includes("eventId") && !TextUtils.isEmpty(eventId)) object.addProperty("eventId", eventId);
         if (policy.includes("timestamp")) object.addProperty("timestamp", timestamp);
+        if (policy.includes("scope") && !TextUtils.isEmpty(scope)) object.addProperty("scope", scope);
+        if (policy.includes("deletedAt") && deletedAt > 0) object.addProperty("deletedAt", deletedAt);
         if (policy.includes("sessionId") && !TextUtils.isEmpty(sessionId)) object.addProperty("sessionId", sessionId);
         if (policy.includes("dedupeKey") && !TextUtils.isEmpty(dedupeKey)) object.addProperty("dedupeKey", dedupeKey);
         if (policy.includes("cid")) object.addProperty("cid", cid);
@@ -174,12 +209,13 @@ public class PlaybackRecord {
         if (policy.includes("episodeName")) object.addProperty("episodeName", episodeName);
         if (policy.includes("episodeUrl")) object.addProperty("episodeUrl", episodeUrl);
         if (policy.includes("episodeIndex") && episodeIndex != null) object.addProperty("episodeIndex", episodeIndex);
-        if (policy.includes("state")) object.addProperty("state", state);
-        if (policy.includes("positionMs")) object.addProperty("positionMs", positionMs);
-        if (policy.includes("durationMs")) object.addProperty("durationMs", durationMs);
-        if (policy.includes("progress")) object.addProperty("progress", progress);
-        if (policy.includes("speed")) object.addProperty("speed", speed);
-        if (policy.includes("completed")) object.addProperty("completed", completed);
+        if (!deletion && policy.includes("state")) object.addProperty("state", state);
+        if (!deletion && policy.includes("positionMs")) object.addProperty("positionMs", positionMs);
+        if (!deletion && policy.includes("durationMs")) object.addProperty("durationMs", durationMs);
+        if (!deletion && policy.includes("progress")) object.addProperty("progress", progress);
+        if (!deletion && policy.includes("speed")) object.addProperty("speed", speed);
+        if (!deletion && policy.includes("speedOverride")) object.addProperty("speedOverride", speedOverride);
+        if (!deletion && policy.includes("completed")) object.addProperty("completed", completed);
         if (policy.includes("appVersion")) object.addProperty("appVersion", appVersion);
         if (policy.includes("client")) object.addProperty("client", client);
         if (policy.includes("clientKey") && !TextUtils.isEmpty(clientKey)) object.addProperty("clientKey", clientKey);
@@ -192,6 +228,8 @@ public class PlaybackRecord {
         record.event = event;
         record.eventId = eventId;
         record.timestamp = timestamp;
+        record.scope = scope;
+        record.deletedAt = deletedAt;
         record.sessionId = sessionId;
         record.dedupeKey = dedupeKey;
         record.cid = cid;
@@ -212,6 +250,7 @@ public class PlaybackRecord {
         record.durationMs = durationMs;
         record.progress = progress;
         record.speed = speed;
+        record.speedOverride = speedOverride;
         record.completed = completed;
         record.appVersion = appVersion;
         record.client = client;
@@ -224,6 +263,8 @@ public class PlaybackRecord {
         event = "";
         eventId = "";
         timestamp = 0;
+        scope = "";
+        deletedAt = 0;
         sessionId = "";
         dedupeKey = "";
         cid = 0;
@@ -244,6 +285,7 @@ public class PlaybackRecord {
         durationMs = 0;
         progress = 0;
         speed = 0;
+        speedOverride = false;
         completed = false;
         appVersion = "";
         client = "";

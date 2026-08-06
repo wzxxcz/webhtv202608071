@@ -9,13 +9,16 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.util.Log;
 import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 
 import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
+import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.Format;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm;
@@ -26,17 +29,26 @@ import androidx.media3.ui.PlayerView;
 
 import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.bean.Result;
+import com.fongmi.android.tv.player.PlaybackAutoContext;
+import com.fongmi.android.tv.player.PlaybackTelemetry;
 import com.fongmi.android.tv.player.PlayerManager;
+import com.fongmi.android.tv.player.VideoAspectMode;
 import com.fongmi.android.tv.player.engine.PlaySpec;
+import com.fongmi.android.tv.player.exo.ExoOutputModeManager;
+import com.fongmi.android.tv.player.exo.ExoOutputModePolicy;
 import com.fongmi.android.tv.player.exo.ExoUtil;
 import com.fongmi.android.tv.service.PlaybackService;
 import com.fongmi.android.tv.setting.PlaybackPerformanceSetting;
 import com.fongmi.android.tv.setting.PlayerSetting;
+import com.fongmi.android.tv.subtitle.RealtimeSubtitleController;
 import com.fongmi.android.tv.ui.base.BaseActivity;
+import com.fongmi.android.tv.ui.dialog.VideoAspectModeDialog;
 import com.fongmi.android.tv.ui.custom.CustomSeekView;
 import com.fongmi.android.tv.utils.ResUtil;
 import com.github.catvod.crawler.SpiderDebug;
 import com.google.common.util.concurrent.ListenableFuture;
+
+import java.util.function.IntConsumer;
 
 public abstract class PlaybackActivity extends BaseActivity implements MediaController.Listener, Player.Listener, ServiceConnection {
 
@@ -48,11 +60,13 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     private boolean audioOnly;
     private boolean redirect;
     private boolean playbackExiting;
+    private String preparedPlaybackKey;
     private boolean bound;
     private boolean stop;
     private boolean lock;
     private int render = -1;
-    private int requestedResizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT;
+    private int requestedAspectMode = VideoAspectMode.ORIGINAL;
+    private ExoOutputModeManager exoOutputModeManager;
 
     protected MediaController controller() {
         return mController;
@@ -63,7 +77,23 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     }
 
     protected PlayerManager player() {
-        return mService.player();
+        return mService == null ? null : mService.player();
+    }
+
+    protected boolean isServiceReady() {
+        return mService != null && mService.player() != null && !mService.player().isReleased();
+    }
+
+    protected View.OnClickListener guarded(Runnable action) {
+        return v -> {
+            if (isServiceReady()) action.run();
+        };
+    }
+
+    protected View.OnClickListener guardedView(java.util.function.Consumer<View> action) {
+        return v -> {
+            if (isServiceReady()) action.accept(v);
+        };
     }
 
     protected boolean isRedirect() {
@@ -139,7 +169,8 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     protected boolean isOwner() {
         String key = getPlaybackKey();
-        return key == null || (mService != null && key.equals(player().getKey()));
+        PlayerManager manager = player();
+        return key == null || (manager != null && key.equals(manager.getKey()));
     }
 
     protected boolean isIdle() {
@@ -168,13 +199,17 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     protected void onPrepare() {
     }
 
+    protected void onPlayerRebuilt() {
+    }
+
     protected void onTracksChanged() {
     }
 
     protected void onTitlesChanged() {
     }
 
-    protected void onPlayerRebuilt() {
+    protected boolean onSourceHttpError(int statusCode, String msg) {
+        return false;
     }
 
     protected void onControllerReady(Player controller) {
@@ -202,16 +237,59 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     protected void onSurfaceAttached() {
     }
 
+    protected void onFirstFrameRendered() {
+    }
+
+    protected void onSeekStarted() {
+    }
+
+    protected void showResizeModeDialog(int currentMode, IntConsumer action) {
+        if (action == null) return;
+        VideoAspectModeDialog.show(this, currentMode, action);
+    }
+
     protected void applyResizeMode(int resizeMode) {
-        requestedResizeMode = resizeMode;
-        int effectiveResizeMode = effectiveResizeMode(resizeMode);
-        logSurfaceState("applyResizeMode before mode=" + resizeMode + " effective=" + effectiveResizeMode);
+        int mode = VideoAspectMode.sanitize(resizeMode);
+        requestedAspectMode = mode;
+        applyResizeModeNow(mode);
         PlayerView view = getExoView();
+        view.post(() -> {
+            if (requestedAspectMode == mode && !isFinishing() && !isDestroyed()) applyResizeModeNow(mode);
+        });
+    }
+
+    private void applyResizeModeNow(int resizeMode) {
+        PlayerView view = getExoView();
+        VideoAspectMode.Spec spec = VideoAspectMode.resolve(resizeMode, viewportAspectRatio(view), PlayerSetting.getCustomAspectRatio());
+        int effectiveResizeMode = effectiveResizeMode(spec.resizeMode());
+        logSurfaceState("applyResizeMode before mode=" + resizeMode + " effective=" + effectiveResizeMode + " aspect=" + spec.targetAspectRatio());
+        if (mService != null) player().setVideoAspect(spec.targetAspectRatio(), spec.stretch());
         view.setResizeMode(effectiveResizeMode);
+        AspectRatioFrameLayout content = view.findViewById(androidx.media3.ui.R.id.exo_content_frame);
+        float contentAspectRatio = spec.hasTargetAspectRatio() ? spec.targetAspectRatio() : sourceAspectRatio();
+        if (!VideoAspectMode.isValidRatio(contentAspectRatio)) contentAspectRatio = 0f;
+        if (content != null) content.setAspectRatio(contentAspectRatio);
         view.requestLayout();
         View surface = view.getVideoSurfaceView();
         if (surface != null) surface.requestLayout();
-        logSurfaceState("applyResizeMode after mode=" + resizeMode + " effective=" + effectiveResizeMode);
+        logSurfaceState("applyResizeMode after mode=" + resizeMode + " effective=" + effectiveResizeMode + " aspect=" + contentAspectRatio);
+    }
+
+    private float viewportAspectRatio(PlayerView view) {
+        View container = view.getParent() instanceof View parent ? parent : view;
+        int width = container.getWidth();
+        int height = container.getHeight();
+        if (width <= 0 || height <= 0) {
+            width = getResources().getDisplayMetrics().widthPixels;
+            height = getResources().getDisplayMetrics().heightPixels;
+        }
+        return width > 0 && height > 0 ? (float) width / height : 0f;
+    }
+
+    private float sourceAspectRatio() {
+        if (mService == null || player() == null || player().getPlayer() == null) return 0f;
+        VideoSize size = player().getPlayer().getVideoSize();
+        return size.width > 0 && size.height > 0 ? size.width * size.pixelWidthHeightRatio / size.height : 0f;
     }
 
     private int effectiveResizeMode(int resizeMode) {
@@ -224,7 +302,16 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     protected void onReclaim() {
     }
 
+    protected boolean shouldBindPlaybackService() {
+        return true;
+    }
+
+    protected boolean shouldPauseOnBackground() {
+        return PlayerSetting.isBackgroundOff();
+    }
+
     protected void seekTo(long time) {
+        onSeekStarted();
         mController.seekTo(player().getPosition() + time);
         mController.play();
     }
@@ -239,12 +326,15 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         } else if (result.getRealUrl().isEmpty()) {
             onError(ResUtil.getString(R.string.error_play_url));
         } else if (result.needParse() || useParse) {
+            preparedPlaybackKey = null;
             attachSurface();
             player().parse(key, result, useParse, metadata, PlayerSetting.isAutoPlay());
         } else {
+            preparedPlaybackKey = null;
             attachSurface();
             player().start(PlaySpec.from(result, key, metadata), timeout, PlayerSetting.isAutoPlay());
         }
+        syncKeepScreenOn();
     }
 
     private boolean rejectUnsupportedDrm(String key, Result result) {
@@ -259,7 +349,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     }
 
     private void bindPlaybackService() {
-        if (bound) return;
+        if (bound || shouldRejectPlaybackConnection()) return;
         long start = System.currentTimeMillis();
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-flow", "bind service start key=%s", getPlaybackKey());
         startService(new Intent(this, PlaybackService.class));
@@ -287,20 +377,46 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         long start = System.currentTimeMillis();
         SessionToken token = new SessionToken(this, new ComponentName(this, PlaybackService.class));
         mControllerFuture = new MediaController.Builder(this, token).setListener(this).buildAsync();
-        mControllerFuture.addListener(this::onControllerConnected, ContextCompat.getMainExecutor(this));
+        mControllerFuture.addListener(this::handleControllerConnected, ContextCompat.getMainExecutor(this));
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-flow", "controller build requested cost=%dms key=%s", System.currentTimeMillis() - start, getPlaybackKey());
     }
 
-    private void onControllerConnected() {
+    protected void onControllerConnected() {
+    }
+
+    protected void onControllerReadyReconciled() {
+    }
+
+    private void reconcileControllerReadyState() {
+        PlayerManager manager = player();
+        if (mController == null || manager == null) return;
+        MediaItem managerItem = manager.getCurrentMediaItem();
+        MediaItem controllerItem = mController.getCurrentMediaItem();
+        String managerMediaId = managerItem == null ? null : managerItem.mediaId;
+        String controllerMediaId = controllerItem == null ? null : controllerItem.mediaId;
+        if (!PlaybackStateReconciliation.shouldReplayReady(getPlaybackKey(), preparedPlaybackKey, manager.getKey(), managerMediaId, controllerMediaId, manager.getPlaybackState(), mController.getPlaybackState())) return;
+        onControllerReadyReconciled();
+    }
+
+    private void handleControllerConnected() {
+        if (shouldRejectPlaybackConnection() || mControllerFuture == null) return;
         long start = System.currentTimeMillis();
         try {
             mController = mControllerFuture.get();
             getSeekView().setPlayer(mController);
+getSeekView().setSeekListener(this::onSeekStarted);
             onControllerReady(mController);
             mController.addListener(this);
+            reconcileControllerReadyState();
         } catch (Exception ignored) {
         }
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-flow", "controller connected cost=%dms key=%s", System.currentTimeMillis() - start, getPlaybackKey());
+        syncKeepScreenOn();
+        if (mController != null) onControllerConnected();
+    }
+
+    private boolean shouldRejectPlaybackConnection() {
+        return playbackExiting || isFinishing() || isDestroyed();
     }
 
     private PendingIntent buildSessionIntent() {
@@ -321,25 +437,33 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     }
 
     private void attachSurface() {
+        attachSurface(true);
+    }
+
+    private void attachSurface(boolean restoreExoShutter) {
         if (mService == null) return;
         int targetRender = getRender();
         logSurfaceState("attach start target=" + targetRender);
-        syncShutter(true);
+        if (restoreExoShutter) syncShutter(true);
+        else hideVideoShutter();
         if (render != targetRender) {
             if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-flow", "switch render from=%d to=%d", render, targetRender);
             if (getExoView().getPlayer() != null) getExoView().setPlayer(null);
             getExoView().setRender(targetRender);
             render = targetRender;
-            syncShutter(true);
+            if (restoreExoShutter) syncShutter(true);
+            else hideVideoShutter();
             logSurfaceState("attach after setRender target=" + targetRender);
         }
         if (getExoView().getPlayer() == null) {
             getExoView().setPlayer(player().getPlayer());
             logSurfaceState("attach after setPlayer");
             syncVideoSurfaceSize(null);
-            syncShutter();
+            if (restoreExoShutter) syncShutter();
+            else hideVideoShutter();
             if (player().isNativePlayer()) getExoView().post(this::syncShutter);
         }
+        publishRenderTarget(getExoView().getVideoSurfaceView());
         onSurfaceAttached();
         logSurfaceState("attach done");
     }
@@ -412,8 +536,15 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         }
     }
 
+    private void hideVideoShutter() {
+        View shutter = getExoView().findViewById(androidx.media3.ui.R.id.exo_shutter);
+        getExoView().setShutterBackgroundColor(Color.TRANSPARENT);
+        if (shutter != null) shutter.setVisibility(View.GONE);
+    }
+
     private void detachSurface() {
         getExoView().setPlayer(null);
+        if (mService != null) player().publishPlaybackRenderTarget(PlaybackAutoContext.RenderTarget.DETACHED);
     }
 
     private void resetVideoSurfaceForDecoderSwitch() {
@@ -424,6 +555,19 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         getExoView().setRender(temporaryRender);
         getExoView().setRender(targetRender);
         render = -1;
+    }
+
+    protected void reattachVideoSurfaceAfterReparent() {
+        if (mService == null) return;
+        PlayerView view = getExoView();
+        view.setKeepContentOnPlayerReset(true);
+        hideVideoShutter();
+        detachSurface();
+        boolean posted = view.post(() -> {
+            if (mService != null && !isFinishing() && !isDestroyed()) attachSurface(false);
+            view.setKeepContentOnPlayerReset(false);
+        });
+        if (!posted) view.setKeepContentOnPlayerReset(false);
     }
 
     protected void setRender() {
@@ -444,8 +588,10 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     private void releaseService(boolean owner) {
         mService.removePlayerCallback(mPlayerCallback);
-        if (owner) mService.setNavigationCallback(null, null);
-        if (mService.hasExternalClient() || mService.hasPlayerCallback()) {
+        mService.clearNavigationCallback(getNavigationCallback());
+        if (owner && mService.isKeepAlive()) {
+            mService.resetSessionActivity();
+        } else if (mService.hasExternalClient() || mService.hasPlayerCallback()) {
             if (owner) mService.suspend();
             mService.resetSessionActivity();
         } else if (owner) {
@@ -471,6 +617,22 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         if (mService != null) mService.removePlayerCallback(mPlayerCallback);
         unbindService(this);
         mService = null;
+    }
+
+    private void syncKeepScreenOn() {
+        if (shouldKeepScreenOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    private boolean shouldKeepScreenOn() {
+        if (!isOwner()) return false;
+        PlayerManager manager = player();
+        if (manager == null || manager.isReleased() || manager.isEmpty()) return false;
+        Player active = mController != null ? mController : manager.getPlayer();
+        int state = active.getPlaybackState();
+        if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) return false;
+        if (active.isPlaying()) return true;
+        return active.getPlayWhenReady() && (state == Player.STATE_BUFFERING || state == Player.STATE_READY);
     }
 
     private String lifecycleState() {
@@ -499,7 +661,12 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
         @Override
         public void onPrepare() {
-            if (isOwner()) PlaybackActivity.this.onPrepare();
+            if (isOwner()) {
+                MediaItem item = player().getCurrentMediaItem();
+                preparedPlaybackKey = item == null ? null : item.mediaId;
+                PlaybackActivity.this.onPrepare();
+                reconcileControllerReadyState();
+            }
         }
 
         @Override
@@ -510,6 +677,11 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         @Override
         public void onTitlesChanged() {
             if (isOwner()) PlaybackActivity.this.onTitlesChanged();
+        }
+
+        @Override
+        public boolean onSourceHttpError(int statusCode, String msg) {
+            return isOwner() && PlaybackActivity.this.onSourceHttpError(statusCode, msg);
         }
 
         @Override
@@ -527,7 +699,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
             if (isOwner()) {
                 if (resetVideoSurface) resetVideoSurfaceForDecoderSwitch();
                 setRender();
-                applyResizeMode(requestedResizeMode);
+                applyResizeMode(requestedAspectMode);
                 PlaybackActivity.this.onPlayerRebuilt();
             }
         }
@@ -537,7 +709,10 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     protected void initView(Bundle savedInstanceState) {
         long start = System.currentTimeMillis();
         super.initView(savedInstanceState);
+        if (!shouldBindPlaybackService()) return;
         ExoUtil.setPlayerView(getExoView());
+        RealtimeSubtitleController.get().bind(getExoView());
+        exoOutputModeManager = new ExoOutputModeManager(getWindow());
         if (deferPlaybackServiceBinding()) bindPlaybackServiceAfterFirstFrame();
         else bindPlaybackService();
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-flow", "initView cost=%dms key=%s deferred=%s", System.currentTimeMillis() - start, getPlaybackKey(), deferPlaybackServiceBinding());
@@ -545,11 +720,16 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     @Override
     public void onIsPlayingChanged(boolean isPlaying) {
+        syncKeepScreenOn();
         if (!isOwner()) return;
-        if (isPlaying) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        else if (!isBuffering()) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        syncShutter();
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "playing changed isPlaying=%s state=%d %s", isPlaying, mController == null ? -1 : mController.getPlaybackState(), lifecycleState());
         onPlayingChanged(isPlaying);
+    }
+
+    @Override
+public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+        syncKeepScreenOn();
     }
 
     @Override
@@ -560,28 +740,130 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     @Override
     public void onPlaybackStateChanged(int state) {
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "state changed state=%d %s", state, lifecycleState());
-        if (isOwner()) onStateChanged(state);
+        syncKeepScreenOn();
+        if (!isOwner()) return;
+        syncShutter();
+        onStateChanged(state);
     }
 
     @Override
     public void onVideoSizeChanged(@NonNull VideoSize size) {
         if (!isOwner()) return;
+        syncShutter();
         logSurfaceState("onVideoSizeChanged size=" + size.width + "x" + size.height + " ratio=" + size.pixelWidthHeightRatio);
+        publishRenderTarget(getExoView().getVideoSurfaceView());
         syncVideoSurfaceSize(size);
+        applyExoOutputMode();
         onSizeChanged(size);
+    }
+
+    private void applyExoOutputMode() {
+        if (mService == null || exoOutputModeManager == null) return;
+        publishRenderTarget(getExoView().getVideoSurfaceView());
+        ExoOutputModeManager.Result result;
+        if (player().isExo() && getRender() == PlayerSetting.RENDER_SURFACE) {
+            Format format = player().getVideoFormat();
+            result = exoOutputModeManager.apply(format);
+        } else {
+            result = exoOutputModeManager.observe("observation-only");
+        }
+        publishDisplayFacts(result);
+        if (SpiderDebug.isEnabled() && result.decision() != null && result.decision().mode() != null) {
+            ExoOutputModePolicy.Mode mode = result.decision().mode();
+            SpiderDebug.log("playback-flow", "exo output mode reason=%s applied=%s target=%dx%d@%.3fHz", result.reason(), result.applied(), mode.width(), mode.height(), mode.refreshRateMilliHz() / 1000f);
+        }
+    }
+
+    private void restoreExoOutputMode() {
+        if (exoOutputModeManager == null) return;
+        ExoOutputModeManager.Result result = exoOutputModeManager.restore();
+        if (mService != null) publishDisplayFacts(result);
+    }
+
+    private void publishDisplayFacts(ExoOutputModeManager.Result result) {
+        if (mService == null || result == null) return;
+        player().publishPlaybackDisplayFacts(
+                toDisplayMode(result.currentMode()),
+                toDisplayMode(result.requestedMode()));
+        ExoOutputModePolicy.Decision decision = result.decision();
+        boolean hasTarget = decision != null && decision.mode() != null;
+        PlaybackTelemetry.DecisionOutcome outcome = result.applied()
+                ? PlaybackTelemetry.DecisionOutcome.REQUESTED
+                : !hasTarget ? PlaybackTelemetry.DecisionOutcome.SUPPRESSED
+                : decision.changeRequired() ? PlaybackTelemetry.DecisionOutcome.SELECTED
+                : PlaybackTelemetry.DecisionOutcome.HELD;
+        player().publishPlaybackDecision(new PlaybackTelemetry.DecisionEvent(
+                PlaybackTelemetry.DecisionDomain.DISPLAY_MODE,
+                outcome,
+                displayModeLabel(result.currentMode()),
+                displayModeLabel(result.requestedMode()),
+                result.applied() ? "window-requested" : displayModeLabel(result.currentMode()),
+                result.reason(),
+                result.applied() ? "none" : result.reason(),
+                java.util.List.of(
+                        displayModeInput("current_mode_id", result.currentMode() == null ? null : result.currentMode().id(), PlaybackAutoContext.ValueSource.SYSTEM_API),
+                        displayModeInput("current_width", result.currentMode() == null ? null : result.currentMode().width(), PlaybackAutoContext.ValueSource.SYSTEM_API),
+                        displayModeInput("current_height", result.currentMode() == null ? null : result.currentMode().height(), PlaybackAutoContext.ValueSource.SYSTEM_API),
+                        displayModeInput("current_refresh_millihz", result.currentMode() == null ? null : result.currentMode().refreshRateMilliHz(), PlaybackAutoContext.ValueSource.SYSTEM_API),
+                        displayModeInput("target_mode_id", result.requestedMode() == null ? null : result.requestedMode().id(), PlaybackAutoContext.ValueSource.PLAYER_MANAGER),
+                        displayModeInput("target_width", result.requestedMode() == null ? null : result.requestedMode().width(), PlaybackAutoContext.ValueSource.PLAYER_MANAGER),
+                        displayModeInput("target_height", result.requestedMode() == null ? null : result.requestedMode().height(), PlaybackAutoContext.ValueSource.PLAYER_MANAGER),
+                        displayModeInput("target_refresh_millihz", result.requestedMode() == null ? null : result.requestedMode().refreshRateMilliHz(), PlaybackAutoContext.ValueSource.PLAYER_MANAGER),
+                        PlaybackTelemetry.DecisionInput.bool("change_required", decision != null && decision.changeRequired(),
+                                PlaybackAutoContext.ValueSource.PLAYER_MANAGER, PlaybackAutoContext.Confidence.HIGH),
+                        PlaybackTelemetry.DecisionInput.bool("window_request", result.applied(),
+                                PlaybackAutoContext.ValueSource.SYSTEM_API, PlaybackAutoContext.Confidence.HIGH))));
+    }
+
+    private static PlaybackTelemetry.DecisionInput displayModeInput(
+            String name, Integer value, PlaybackAutoContext.ValueSource source) {
+        return value == null
+                ? PlaybackTelemetry.DecisionInput.unknown(name)
+                : PlaybackTelemetry.DecisionInput.number(name, value,
+                source, PlaybackAutoContext.Confidence.HIGH);
+    }
+
+    private static String displayModeLabel(ExoOutputModePolicy.Mode mode) {
+        return mode == null ? "unknown" : "mode-" + mode.id();
+    }
+
+    private void publishRenderTarget(View surface) {
+        if (mService == null) return;
+        PlaybackAutoContext.RenderTarget target = surface instanceof SurfaceView
+                ? PlaybackAutoContext.RenderTarget.SURFACE_VIEW
+                : surface instanceof TextureView
+                ? PlaybackAutoContext.RenderTarget.TEXTURE_VIEW
+                : PlaybackAutoContext.RenderTarget.UNKNOWN;
+        player().publishPlaybackRenderTarget(target);
+    }
+
+    private static PlaybackAutoContext.DisplayMode toDisplayMode(ExoOutputModePolicy.Mode mode) {
+        return mode == null ? PlaybackAutoContext.DisplayMode.unknown()
+                : new PlaybackAutoContext.DisplayMode(mode.id(), mode.width(), mode.height(), mode.refreshRateMilliHz());
+    }
+
+    @Override
+    public void onRenderedFirstFrame() {
+        if (isOwner()) onFirstFrameRendered();
     }
 
     @Override
     public void onServiceConnected(ComponentName name, IBinder binder) {
+        if (shouldRejectPlaybackConnection()) return;
         long start = System.currentTimeMillis();
-        mService = ((PlaybackService.LocalBinder) binder).getService();
+        PlaybackService connectedService = ((PlaybackService.LocalBinder) binder).getService();
+        if (shouldRejectPlaybackConnection()) return;
+        mService = connectedService;
         mService.replaceBinding(this::closePiP);
         mService.setSessionActivity(buildSessionIntent());
         mService.setPlaybackForeground(true);
         mService.setNavigationCallback(getNavigationCallback(), getPlaybackKey());
         mService.addPlayerCallback(mPlayerCallback);
         player().setLutAllowed(isLutAllowed());
+        syncKeepScreenOn();
         player().setDanmakuForeground(true);
+        publishRenderTarget(getExoView().getVideoSurfaceView());
+        applyExoOutputMode();
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-flow", "service connected cost=%dms key=%s", System.currentTimeMillis() - start, getPlaybackKey());
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "service connected %s", lifecycleState());
         onServiceConnected();
@@ -591,6 +873,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     public void onServiceDisconnected(ComponentName name) {
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "service disconnected name=%s %s", name, lifecycleState());
         mService = null;
+        preparedPlaybackKey = null;
     }
 
     @Override
@@ -603,10 +886,12 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "activity resume %s", lifecycleState());
         playbackExiting = false;
         setRedirect(false);
+        applyExoOutputMode();
         if (shouldReclaim()) {
             detachSurface();
             onReclaim();
         }
+        syncKeepScreenOn();
     }
 
     @Override
@@ -622,9 +907,10 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
             mService.setPlaybackForeground(false);
             if (isOwner()) player().setDanmakuForeground(false);
         }
+        restoreExoOutputMode();
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "activity stop backgroundOff=%s %s", PlayerSetting.isBackgroundOff(), lifecycleState());
         super.onStop();
-        if (isOwner() && !isAudioOnly() && PlayerSetting.isBackgroundOff() && mController != null) mController.pause();
+        if (isOwner() && !isAudioOnly() && shouldPauseOnBackground() && mController != null) mController.pause();
     }
 
     @Override
@@ -636,6 +922,8 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     @Override
     protected void onDestroy() {
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "activity destroy beforeRelease %s", lifecycleState());
+        RealtimeSubtitleController.get().unbind(getExoView());
+        restoreExoOutputMode();
         super.onDestroy();
         if (isChangingConfigurations()) {
             if (mService != null) mService.removePlayerCallback(mPlayerCallback);
